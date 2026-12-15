@@ -6,7 +6,8 @@
     "require": {
         "neos/flow": "^7.0 || ^8.0",
         "neos/content-repository": "^7.0 || ^8.0",
-        "flowpack/jobqueue-common": "^3.0 || dev-master",
+        "flowpack/jobqueue-common": "^3.5",
+        "flowpack/jobqueue-doctrine": "^3.4",
         "medienreaktor/meilisearch": "dev-bugfix/combined-fixes"
     },
     "autoload": {

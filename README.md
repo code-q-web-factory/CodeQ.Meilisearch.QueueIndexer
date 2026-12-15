@@ -44,17 +44,14 @@ Flowpack:
           preset: 'CodeQ.Meilisearch.QueueIndexer.Live'
       presets:
         'CodeQ.Meilisearch.QueueIndexer.Live':
-          className: 'CodeQ\Meilisearch\QueueIndexer\Queue\DoctrineQueue'
+          className: 'Flowpack\JobQueue\Doctrine\Queue\DoctrineQueue'
           options:
             tableName: 'codeq_meilisearch_queueindexer_live'
+            reservationTimeout: 300
 ```
 
-The class extends the Flowpack Doctrine queue by a worker lock and a way to
-read the reserved messages. The worker needs both to put stranded jobs back
-(see [Production Worker](#production-worker)); with another backend class it
-skips that step.
-
-Set up the queue after installing:
+Set up the queue after installing, and again after updating
+`flowpack/jobqueue-doctrine` to 3.4, which adds two columns to the table:
 
 ```bash
 ./flow queue:setup 'CodeQ.Meilisearch.QueueIndexer.Live'
@@ -107,10 +104,10 @@ those state names, and the output also names the backend and its table:
 
 ```
 CodeQ.Meilisearch.QueueIndexer.Live
-  Backend          : CodeQ\Meilisearch\QueueIndexer\Queue\DoctrineQueue
+  Backend          : Flowpack\JobQueue\Doctrine\Queue\DoctrineQueue
   Table            : codeq_meilisearch_queueindexer_live
   state "ready"    : 3  waiting for a worker, including jobs released for a retry
-  state "reserved" : 1  held by a worker, or left behind by one that died
+  state "reserved" : 1  held by a worker, alive or killed and not yet released
   state "failed"   : 2  given up after 4 attempts
   rows in total    : 6
 ```
@@ -224,22 +221,20 @@ done
 
 Run one worker per queue. A worker that is killed while it executes a job
 (deploy, pod rollout, lost leader lease, out of memory) leaves that job in the
-state `reserved`, and the Doctrine backend never times a reservation out. A
-starting worker therefore puts reserved jobs back to `ready`.
+state `reserved`. The Doctrine queue gives such jobs back on its own, from
+`flowpack/jobqueue-doctrine` 3.4 on; the running worker checks once a minute:
 
-- Nothing in the queue tells a stranded reservation from one a living worker
-  holds. Each worker takes a database lock (`GET_LOCK`) for as long as it runs
-  and recovers jobs only when it got the lock. A worker started beside a
-  running one, for example for a drain, leaves the reserved jobs alone and says
-  so. The database releases the lock when the worker's connection ends, however
-  the worker died. This needs MySQL or MariaDB; on another database no job is
-  put back.
-- Only indexing jobs and variant-replacing removal jobs are put back. They read
-  the current live content when they run, so running one twice is harmless.
-- Each requeue counts as a failed attempt. A job that kills the worker every
-  time ends as `failed` once `maximumNumberOfReleases` is spent, so it cannot
-  take every restarted worker down again.
-- Removal jobs queued by version 0.2 or older delete a document outright. They
-  are not put back, because the node may have been published again since. They
-  stay `reserved`, like any payload the worker cannot read as one of its jobs,
-  and the worker names their message ids on every start.
+- A job whose worker ran on the same host and is gone is released at that
+  check.
+- A job whose worker ran on another host, such as a replaced container, is
+  released once its reservation is older than `reservationTimeout`. The preset
+  sets 300 seconds. A job that takes longer is released while it still runs and
+  then runs twice, which is harmless: indexing jobs and variant-replacing
+  removal jobs read the current live content when they run.
+- Each release counts as a failed attempt. A job that kills the worker every
+  time ends as `failed` once `maximumNumberOfReleases` is spent
+  (`flowpack/jobqueue-common` 3.5), so it cannot take every restarted worker
+  down again.
+- Removal jobs queued by version 0.2 or older delete a document outright and
+  are released like any other job. Drain the queue before updating from such a
+  version.

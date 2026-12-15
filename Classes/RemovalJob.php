@@ -17,7 +17,12 @@ class RemovalJob extends AbstractIndexingJob
 {
     public function execute(QueueInterface $queue, Message $message): bool
     {
-        if ($this->replacesVariants()) {
+        if (
+            isset($this->node['documentAggregateIdentifier'], $this->node['dimensionCombinations'])
+            && is_string($this->node['documentAggregateIdentifier'])
+            && $this->node['documentAggregateIdentifier'] !== ''
+            && is_array($this->node['dimensionCombinations'])
+        ) {
             $this->nodeIndexer->replaceVariants(
                 $this->node['documentAggregateIdentifier'],
                 $this->node['dimensionCombinations']
@@ -74,22 +79,6 @@ class RemovalJob extends AbstractIndexingJob
         $this->nodeIndexer->removeNode($node);
         $this->nodeIndexer->flush();
         return true;
-    }
-
-    public function isRepeatable(): bool
-    {
-        // The older payload forms delete a document outright. Replayed after the
-        // node was published again, they would remove a document that belongs
-        // in the index.
-        return $this->replacesVariants();
-    }
-
-    protected function replacesVariants(): bool
-    {
-        return isset($this->node['documentAggregateIdentifier'], $this->node['dimensionCombinations'])
-            && is_string($this->node['documentAggregateIdentifier'])
-            && $this->node['documentAggregateIdentifier'] !== ''
-            && is_array($this->node['dimensionCombinations']);
     }
 
     public function getLabel(): string

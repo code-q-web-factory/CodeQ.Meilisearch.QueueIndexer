@@ -93,11 +93,4 @@ abstract class AbstractIndexingJob implements JobInterface
     {
         return $this->identifier;
     }
-
-    /**
-     * Whether running this job a second time, possibly much later, still leaves
-     * the index in the state the content repository has by then. The worker
-     * only puts such jobs back after another worker died while holding them.
-     */
-    abstract public function isRepeatable(): bool;
 }

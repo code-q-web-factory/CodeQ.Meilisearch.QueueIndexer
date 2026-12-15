@@ -7,8 +7,6 @@ namespace CodeQ\Meilisearch\QueueIndexer\Tests\Unit\Command;
 use CodeQ\Meilisearch\QueueIndexer\AbstractIndexingJob;
 use CodeQ\Meilisearch\QueueIndexer\Command\NodeIndexQueueCommandController;
 use CodeQ\Meilisearch\QueueIndexer\IndexingJob;
-use CodeQ\Meilisearch\QueueIndexer\Queue\DoctrineQueue;
-use CodeQ\Meilisearch\QueueIndexer\RemovalJob;
 use Flowpack\JobQueue\Common\Exception as JobQueueException;
 use Flowpack\JobQueue\Common\Job\JobInterface;
 use Flowpack\JobQueue\Common\Job\JobManager;
@@ -66,7 +64,6 @@ class NodeIndexQueueCommandControllerTest extends TestCase
         $this->inject($controller, 'nodeFactory', $this->createMock(NodeFactory::class));
         $this->inject($controller, 'persistenceManager', $this->createMock(PersistenceManagerInterface::class));
         $this->inject($controller, 'jobManager', $jobManager);
-        $this->inject($controller, 'queueManager', $this->mockQueueManager($this->mockQueue(0, 0, 0)));
         $this->inject($controller, 'throwableStorage', $throwableStorage);
         $this->inject($controller, 'logger', $logger);
         $this->inject($controller, 'response', new Response());
@@ -178,71 +175,6 @@ class NodeIndexQueueCommandControllerTest extends TestCase
         );
     }
 
-    public function testWorkPutsBackTheJobsAPreviousWorkerLeftReserved(): void
-    {
-        $variants = ['documentAggregateIdentifier' => 'root-aggregate', 'dimensionCombinations' => [['language' => ['de']]]];
-        $queue = $this->createMock(DoctrineQueue::class);
-        $queue->method('acquireWorkerLock')->willReturn(true);
-        $queue->method('findReservedMessages')->willReturn([
-            new Message('11', serialize(new IndexingJob('live', $variants)), 0),
-            new Message('12', serialize(new RemovalJob(null, $variants)), 3),
-            new Message('13', serialize(new RemovalJob(null, ['documentIdentifier' => 'document-hash'])), 0),
-            new Message('14', 'not a serialized job', 0),
-        ]);
-        $queue->expects(self::once())->method('release')->with('11');
-        $queue->expects(self::once())->method('abort')->with('12');
-
-        $jobManager = $this->createMock(JobManager::class);
-        $jobManager->expects(self::once())->method('waitAndExecute')->willReturn(null);
-
-        $logger = $this->createMock(LoggerInterface::class);
-        $logger->expects(self::exactly(3))->method('warning');
-
-        $controller = $this->createController();
-        $this->inject($controller, 'jobManager', $jobManager);
-        $this->inject($controller, 'logger', $logger);
-        $this->inject($controller, 'queueManager', $this->mockQueueManager($queue, ['maximumNumberOfReleases' => 3]));
-
-        try {
-            $controller->workCommand(null, null, false, true);
-            self::fail('The worker must quit once the queue is empty.');
-        } catch (StopCommandException $exception) {
-        }
-
-        self::assertSame([
-            'Requeued 1 job a previous worker left reserved (message 11)',
-            'Marked 1 job as failed that a worker left reserved once too often (message 12)',
-            'Left 2 jobs reserved that are not known to be safe to repeat; inspect by hand (message 13, 14)',
-        ], array_slice($controller->outputLines, 0, 3));
-    }
-
-    public function testWorkLeavesReservedJobsAloneWhileAnotherWorkerHoldsTheLock(): void
-    {
-        $queue = $this->createMock(DoctrineQueue::class);
-        $queue->method('acquireWorkerLock')->willReturn(false);
-        $queue->expects(self::never())->method('findReservedMessages');
-        $queue->expects(self::never())->method('release');
-        $queue->expects(self::never())->method('abort');
-
-        $jobManager = $this->createMock(JobManager::class);
-        $jobManager->expects(self::once())->method('waitAndExecute')->willReturn(null);
-
-        $controller = $this->createController();
-        $this->inject($controller, 'jobManager', $jobManager);
-        $this->inject($controller, 'queueManager', $this->mockQueueManager($queue));
-
-        try {
-            $controller->workCommand(null, null, false, true);
-            self::fail('The worker must quit once the queue is empty.');
-        } catch (StopCommandException $exception) {
-        }
-
-        self::assertSame(
-            'Leaving reserved jobs alone: another worker runs on this queue, or the database has no GET_LOCK',
-            $controller->outputLines[0]
-        );
-    }
-
     public function testStatusReportsEveryBackendStateTogetherWithTheTableItCounted(): void
     {
         $controller = $this->createController();
@@ -258,7 +190,7 @@ class NodeIndexQueueCommandControllerTest extends TestCase
             '  Backend          : Flowpack\\JobQueue\\Doctrine\\Queue\\DoctrineQueue',
             '  Table            : codeq_meilisearch_queueindexer_live',
             '  state "ready"    : 4  waiting for a worker, including jobs released for a retry',
-            '  state "reserved" : 1  held by a worker, or left behind by one that died',
+            '  state "reserved" : 1  held by a worker, alive or killed and not yet released',
             '  state "failed"   : 37  given up after 4 attempts',
             '  rows in total    : 42',
         ], $controller->outputLines);

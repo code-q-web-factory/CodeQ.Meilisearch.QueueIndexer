@@ -14,6 +14,10 @@ Flowpack:
 
       presets:
         'CodeQ.Meilisearch.QueueIndexer.Live':
-          className: 'CodeQ\Meilisearch\QueueIndexer\Queue\DoctrineQueue'
+          className: 'Flowpack\JobQueue\Doctrine\Queue\DoctrineQueue'
           options:
             tableName: 'codeq_meilisearch_queueindexer_live'
+            # Seconds after which the queue gives back a job whose worker ran on
+            # another host and is gone, such as a replaced container. Longer than
+            # any indexing job takes; a job released too early only runs twice.
+            reservationTimeout: 300
