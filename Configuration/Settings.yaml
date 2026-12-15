@@ -14,6 +14,6 @@ Flowpack:
 
       presets:
         'CodeQ.Meilisearch.QueueIndexer.Live':
-          className: 'Flowpack\JobQueue\Doctrine\Queue\DoctrineQueue'
+          className: 'CodeQ\Meilisearch\QueueIndexer\Queue\DoctrineQueue'
           options:
             tableName: 'codeq_meilisearch_queueindexer_live'

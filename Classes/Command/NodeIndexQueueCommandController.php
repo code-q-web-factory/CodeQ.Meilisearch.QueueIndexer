@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace CodeQ\Meilisearch\QueueIndexer\Command;
 
+use CodeQ\Meilisearch\QueueIndexer\AbstractIndexingJob;
 use CodeQ\Meilisearch\QueueIndexer\IndexingJob;
+use CodeQ\Meilisearch\QueueIndexer\Queue\DoctrineQueue;
+use CodeQ\Meilisearch\QueueIndexer\RemovalJob;
 use Flowpack\JobQueue\Common\Exception;
 use Flowpack\JobQueue\Common\Job\JobManager;
 use Flowpack\JobQueue\Common\Queue\QueueManager;
@@ -133,6 +136,8 @@ class NodeIndexQueueCommandController extends CommandController
             ]);
         }
 
+        $this->requeueStrandedJobs();
+
         $startTime = time();
         $numberOfJobExecutions = 0;
         // Counts consecutive waitAndExecute() failures so we can back off if the queue
@@ -221,6 +226,94 @@ class NodeIndexQueueCommandController extends CommandController
                 $this->quit();
             }
         } while (true);
+    }
+
+    /**
+     * Put the jobs back that a previous worker held when it died.
+     *
+     * A worker that is killed mid-job (deploy, pod rollout, lost leader lease,
+     * out of memory) leaves its message "reserved". The Doctrine backend never
+     * times a reservation out, so that index update would be lost for good.
+     *
+     * Nothing in the queue tells a stranded reservation from one a living worker
+     * holds. The worker therefore takes a database lock for as long as it runs
+     * and only recovers jobs when it got that lock: then no other worker is
+     * alive. A worker started beside a running one, say for a drain, leaves the
+     * reserved jobs alone.
+     *
+     * Each requeue counts as a failed attempt. A job that kills the worker every
+     * time, for example by exhausting the memory, therefore ends as "failed"
+     * instead of taking every restarted worker down again.
+     */
+    protected function requeueStrandedJobs(): void
+    {
+        try {
+            $queue = $this->queueManager->getQueue(self::LIVE_QUEUE_NAME);
+            if (!$queue instanceof DoctrineQueue) {
+                return;
+            }
+            if (!$queue->acquireWorkerLock()) {
+                $this->outputLine(
+                    'Leaving reserved jobs alone: another worker runs on this queue, or the database has no GET_LOCK'
+                );
+                return;
+            }
+            $queueSettings = $this->queueManager->getQueueSettings(self::LIVE_QUEUE_NAME);
+            $maximumNumberOfReleases = (int)($queueSettings['maximumNumberOfReleases']
+                ?? JobManager::DEFAULT_MAXIMUM_NUMBER_RELEASES);
+
+            $requeued = [];
+            $givenUp = [];
+            $leftReserved = [];
+            foreach ($queue->findReservedMessages() as $message) {
+                if (!$this->isRepeatableJob($message->getPayload())) {
+                    $leftReserved[] = $message->getIdentifier();
+                } elseif ($message->getNumberOfReleases() < $maximumNumberOfReleases) {
+                    $queue->release($message->getIdentifier());
+                    $requeued[] = $message->getIdentifier();
+                } else {
+                    $queue->abort($message->getIdentifier());
+                    $givenUp[] = $message->getIdentifier();
+                }
+            }
+        } catch (\Throwable $exception) {
+            // The work loop reports a broken backend and backs off; do not die before it.
+            $this->logger->error(
+                'Requeueing stranded Meilisearch indexing jobs failed: ' . $exception->getMessage(),
+                LogEnvironment::fromMethodName(__METHOD__)
+            );
+            return;
+        }
+
+        $reports = [
+            'Requeued %d job%s a previous worker left reserved (%s)' => $requeued,
+            'Marked %d job%s as failed that a worker left reserved once too often (%s)' => $givenUp,
+            'Left %d job%s reserved that are not known to be safe to repeat; inspect by hand (%s)' => $leftReserved,
+        ];
+        foreach ($reports as $format => $messageIdentifiers) {
+            if ($messageIdentifiers === []) {
+                continue;
+            }
+            $report = sprintf(
+                $format,
+                count($messageIdentifiers),
+                count($messageIdentifiers) === 1 ? '' : 's',
+                'message ' . implode(', ', $messageIdentifiers)
+            );
+            $this->logger->warning($report, LogEnvironment::fromMethodName(__METHOD__));
+            $this->outputLine($report);
+        }
+    }
+
+    protected function isRepeatableJob(string $payload): bool
+    {
+        try {
+            $job = unserialize($payload, ['allowed_classes' => [IndexingJob::class, RemovalJob::class]]);
+        } catch (\Throwable $exception) {
+            return false;
+        }
+
+        return $job instanceof AbstractIndexingJob && $job->isRepeatable();
     }
 
     /**
@@ -452,7 +545,7 @@ class NodeIndexQueueCommandController extends CommandController
             $this->outputLine('  Table            : %s', [$tableName]);
         }
         $this->outputLine('  state "ready"    : %d  waiting for a worker, including jobs released for a retry', [$ready]);
-        $this->outputLine('  state "reserved" : %d  currently held by a worker', [$reserved]);
+        $this->outputLine('  state "reserved" : %d  held by a worker, or left behind by one that died', [$reserved]);
         $this->outputLine('  state "failed"   : %d  given up after %d attempt%s', [
             $failed,
             $maximumNumberOfAttempts,

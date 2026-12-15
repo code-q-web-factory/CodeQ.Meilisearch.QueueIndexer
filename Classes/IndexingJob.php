@@ -100,6 +100,12 @@ class IndexingJob extends AbstractIndexingJob
         return true;
     }
 
+    public function isRepeatable(): bool
+    {
+        // Both payload forms read the current live content when they run.
+        return true;
+    }
+
     public function getLabel(): string
     {
         return sprintf('Meilisearch Indexing Job (%s)', $this->getIdentifier());
